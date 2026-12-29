@@ -5,7 +5,9 @@ no-default-features = false
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable; migrating to jiff is a separate change" },
+]
 
 [bans]
 multiple-versions = "allow"
