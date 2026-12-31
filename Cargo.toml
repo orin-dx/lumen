@@ -28,9 +28,9 @@ lumen-store = { path = "crates/lumen-store" }
 lumen-fixtures = { path = "crates/lumen-fixtures" }
 
 # Database & Storage
-rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
+rusqlite = { version = "0.41", features = ["bundled", "chrono", "fallible_uint"] }
 r2d2 = "0.8"
-r2d2_sqlite = "0.25"
+r2d2_sqlite = "0.36"
 camino = { version = "1.1", features = ["serde1"] }
 tempfile = "3.13"
 proptest = "1.6"

@@ -13,6 +13,9 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: "0"
+  # moon 2.x still loads its plugins from ghcr.io/moonrepo, which no longer authorizes pulls.
+  MOON_PLUGINS_USE_URL_DIST: "true"
+  PROTO_PLUGINS_USE_URL_DIST: "true"
 
 jobs:
   ci:
@@ -29,7 +32,7 @@ jobs:
           components: clippy,rustfmt
 
       - name: Setup moon toolchain
-        uses: moonrepo/setup-toolchain@v0
+        uses: titon/setup-toolchain@c4aa12fe097d6e6170213db1e7dbe63ab1e23955 # v0.6.6
 
       - name: Install just
         uses: extractions/setup-just@v2
