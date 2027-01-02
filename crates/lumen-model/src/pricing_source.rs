@@ -7,7 +7,10 @@ use crate::pricing::{PricingRate, TokenRateKind};
 /// Vendored snapshot of LiteLLM's community-maintained `model_prices_and_context_window.json`
 /// (github.com/BerriAI/litellm), refreshed via `just update-pricing` (CRIT-LUMEN-170). Never
 /// fetched live: Lumen prices historical sessions and needs point-in-time-stable rates, so this
-/// is a periodic, explicit re-vendor, not a per-request fetch.
+/// is a periodic, explicit re-vendor, not a per-request fetch. Individual upstream entries can be
+/// copied in verbatim ahead of a full refresh (the Claude 5.5/5.6/Fable 5.1/5.2/Mythos 5.1/5.2
+/// entries were, because a full refresh also drops still-used historical models such as
+/// `claude-opus-4-1` and `claude-sonnet-4-20250514`); diff a full refresh for removals first.
 const VENDORED_JSON: &str = include_str!("../data/litellm_model_prices.json");
 
 /// `litellm_provider` values treated as a model's direct, first-party API -- never a resale or
