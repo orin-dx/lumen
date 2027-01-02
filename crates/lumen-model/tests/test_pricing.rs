@@ -964,3 +964,57 @@ fn test_cost_reflects_is_fully_priced_and_formats_correctly() {
         Cost::Priced(recognized.per_model["claude-sonnet-5"].cost_usd)
     );
 }
+
+/// Every Claude 5-generation model Anthropic lists on platform.claude.com/docs/en/about-claude/pricing
+/// (read 2027-01-01), at the listed USD per MTok: input, 5m cache write, 1h cache write, cache
+/// read, output. Haiku 5.5's rows are its rates for prompts up to 100,000 tokens.
+#[test]
+fn test_claude_5_generation_rates_match_anthropic_pricing() {
+    let table = PricingTable::seed();
+    let as_of = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+
+    let cases: &[(&str, [f64; 5])] = &[
+        ("claude-fable-5-2", [8.00, 10.00, 16.00, 0.20, 40.00]),
+        ("claude-mythos-5-2", [8.00, 10.00, 16.00, 0.20, 40.00]),
+        ("claude-fable-5-1", [10.00, 12.50, 20.00, 0.25, 50.00]),
+        ("claude-mythos-5-1", [10.00, 12.50, 20.00, 0.25, 50.00]),
+        ("claude-fable-5", [10.00, 12.50, 20.00, 1.00, 50.00]),
+        ("claude-opus-5-6", [4.00, 5.00, 8.00, 0.20, 20.00]),
+        ("claude-opus-5-5", [4.00, 5.00, 8.00, 0.20, 20.00]),
+        ("claude-opus-5", [5.00, 6.25, 10.00, 0.50, 25.00]),
+        ("claude-opus-4-8", [5.00, 6.25, 10.00, 0.50, 25.00]),
+        ("claude-sonnet-5-6", [2.00, 2.50, 4.00, 0.10, 10.00]),
+        ("claude-sonnet-5-5", [2.00, 2.50, 4.00, 0.10, 10.00]),
+        ("claude-sonnet-5", [2.00, 2.50, 4.00, 0.20, 10.00]),
+        ("claude-haiku-5-5", [0.10, 0.125, 0.20, 0.01, 0.50]),
+        ("claude-haiku-4-5", [1.00, 1.25, 2.00, 0.10, 5.00]),
+    ];
+    let kinds = [
+        TokenRateKind::Input,
+        TokenRateKind::CacheWrite,
+        TokenRateKind::CacheWrite1h,
+        TokenRateKind::CacheRead,
+        TokenRateKind::Output,
+    ];
+
+    for (model, rates) in cases {
+        assert!(table.is_recognized(model), "{model} must be priced");
+        for (kind, expected) in kinds.iter().zip(rates) {
+            let actual = table.rate_for(model, None, *kind, as_of);
+            assert!((actual - expected).abs() < 1e-9, "{model} {kind:?}: expected ${expected}/M, got ${actual}/M");
+        }
+    }
+}
+
+/// A new minor version must read as unpriced until its rates are vendored, never as the
+/// previous version (or, for Opus, the Opus 3 family's legacy "claude-opus" row).
+#[test]
+fn test_unknown_claude_minor_version_is_not_priced_as_an_older_model() {
+    let table = PricingTable::seed();
+
+    for model in ["claude-sonnet-5-9", "claude-opus-5-9", "claude-haiku-5-9", "claude-fable-5-9"] {
+        assert!(!table.is_recognized(model), "{model} must not normalize to an older model's key");
+    }
+    // A release date after a version still strips.
+    assert!(table.is_recognized("claude-sonnet-5-5-20261101"));
+}

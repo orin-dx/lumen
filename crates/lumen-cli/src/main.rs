@@ -714,6 +714,30 @@ mod tests {
         );
     }
 
+    fn claude_code_fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../lumen-session/tests/fixtures/claude-code").join(name)
+    }
+
+    #[test]
+    fn load_session_rolls_up_subagents_from_the_session_id_directory() {
+        let transcript =
+            load_session(&claude_code_fixture("subagent-session/sess-parent.jsonl")).expect("parse session fixture");
+
+        assert_eq!(transcript.subagents.len(), 1);
+        assert_eq!(transcript.subagents[0].subagent_role.as_deref(), Some("agent-a1"));
+        // Parent and subagent on claude-haiku-4-5; see test_claude_usage_accounting for the arithmetic.
+        assert!((transcript.rolled_up_economics().total_cost_usd - 0.006219).abs() < 1e-9);
+    }
+
+    #[test]
+    fn load_session_accepts_claude_print_stream_json_output() {
+        let transcript = load_session(&claude_code_fixture("stream-json.jsonl")).expect("parse stream-json fixture");
+
+        assert_eq!(transcript.orchestrator, OrchestratorKind::ClaudeCode);
+        assert_eq!(transcript.session_id, "sess-stream");
+        assert!((transcript.rolled_up_economics().total_cost_usd - 0.016634).abs() < 1e-9);
+    }
+
     #[test]
     fn load_session_parses_recognized_claude_code_transcript() {
         let file = write_temp_file(lumen_fixtures::real_claude_session_dump());

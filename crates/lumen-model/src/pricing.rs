@@ -186,6 +186,13 @@ impl PricingTable {
             if !parts[end..].iter().all(|seg| Self::is_safe_strip_segment(seg)) {
                 continue;
             }
+            // A 1-2 digit segment directly after the kept prefix is a model version number
+            // ("claude-sonnet-5-5" is Sonnet 5.5), not a release suffix: stripping it would price
+            // a new model at an older one's rates. Dates and release suffixes that follow a
+            // version ("-20241022", "-2024-08-06", "-001") have 3+ digits in their first segment.
+            if parts.get(end).is_some_and(|seg| Self::is_version_number(seg)) {
+                continue;
+            }
             let candidate = &model[..Self::prefix_byte_len(&parts, end)];
             if self.rates.iter().any(|r| r.model == candidate) {
                 return Some(candidate);
@@ -204,7 +211,8 @@ impl PricingTable {
     /// encode version/date/scale is small and closed.
     ///
     /// 1. Numeric-only segments ("20241022", "001", "0528", "4", "1") -- a bare number is never
-    ///    a model-tier name.
+    ///    a model-tier name. `normalize_model_key` still refuses to strip a 1-2 digit segment
+    ///    that directly follows the kept prefix, since that is the model's own version number.
     /// 2. Parameter-scale segments matching `^\d+[A-Za-z]$` ("32b", "70b") -- digits followed by
     ///    exactly one trailing letter denote model SIZE within the same family/price tier, not
     ///    a different-tier product name. Deliberately the strict single-trailing-letter form,
@@ -235,6 +243,12 @@ impl PricingTable {
         // "-fast"/"-high" as part of the model name string for a genuinely different-priced
         // tier, this allowlist entry would silently mis-price it -- revisit if that's observed.
         matches!(segment, "exp" | "latest" | "preview" | "instruct" | "chat" | "fast" | "high")
+    }
+
+    /// Whether `segment` is a short model version number ("5", "4", "12"), as opposed to a
+    /// release date or suffix ("20241022", "2024", "001", "0528").
+    fn is_version_number(segment: &str) -> bool {
+        (1..=2).contains(&segment.len()) && segment.chars().all(|c| c.is_ascii_digit())
     }
 
     /// Byte length of the '-'-joined prefix consisting of the first `count` elements of
