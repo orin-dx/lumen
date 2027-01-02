@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use compact_str::CompactString;
 use lumen_model::*;
 use smallvec::SmallVec;
+use std::collections::HashMap;
 use std::io::BufRead;
 
 use crate::adapter::{AdapterCapabilities, IngestionError, SessionAdapter, SessionSource};
@@ -43,41 +44,441 @@ impl SessionAdapter for ClaudeCodeAdapter {
     }
 }
 
+/// Parse state for one conversation chain. A Claude Code file can hold more than one: the main
+/// chain plus subagent branches (`isSidechain: true` in session files, a non-null
+/// `parent_tool_use_id` in `claude -p --output-format stream-json` output). Each branch is billed
+/// on its own requests, so each is priced and reported as its own child transcript.
+struct ChainState {
+    model_family: CompactString,
+    turns: Vec<CanonicalTurn>,
+    started_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    has_start: bool,
+    /// Whether any entry was routed to this chain. A file whose main chain stays empty is a
+    /// subagent's own file, whose single sidechain is the transcript.
+    has_entries: bool,
+    // One TurnPricingInput per API message with usage, priced independently at its own
+    // timestamp, so a session spanning a rate-table change is priced on both sides of it.
+    pricing_inputs: Vec<TurnPricingInput>,
+    otel_conversation_id: Option<CompactString>,
+    compaction_events: SmallVec<[CompactionEvent; 4]>,
+    compaction_sequence: u32,
+    // CRIT-LUMEN-182: carries a Skill invocation's attribution forward across subsequent
+    // assistant turns, since Claude Code gives no structural signal for "this turn happened
+    // because of that earlier skill" -- see attribution_from_tool_calls's own doc comment.
+    // Reset on the next real user turn (a new top-level request); carried through ToolResult
+    // turns unchanged. Overwritten (not reset) by a newer Skill invocation.
+    current_attribution: Option<AttributionSource>,
+    // Claude Code's own reported cost (`costUSD` in session files, `total_cost_usd` on a
+    // stream-json `result` line), wired through TokenEconomics::calculate's provided_cost_usd
+    // twin-field (CRIT-LUMEN-160) for drift detection. Treated last-write-wins.
+    last_cost_usd: Option<f64>,
+    // Claude Code writes one line per content block of an API message, each repeating that
+    // message's usage. Keyed by `message.id` so every block lands on one turn and one priced
+    // usage row instead of being counted once per block.
+    messages: HashMap<CompactString, MessageSlot>,
+}
+
+/// Where an already-seen API message's usage and turn live.
+#[derive(Debug, Clone, Copy, Default)]
+struct MessageSlot {
+    pricing_index: Option<usize>,
+    turn_index: Option<usize>,
+}
+
+impl ChainState {
+    fn new() -> Self {
+        let now = Utc::now();
+        Self {
+            model_family: CompactString::new("claude-code-unknown-model"),
+            turns: Vec::new(),
+            started_at: now,
+            ended_at: now,
+            has_start: false,
+            has_entries: false,
+            pricing_inputs: Vec::new(),
+            otel_conversation_id: None,
+            compaction_events: SmallVec::new(),
+            compaction_sequence: 0,
+            current_attribution: None,
+            last_cost_usd: None,
+            messages: HashMap::new(),
+        }
+    }
+
+    fn ingest(
+        &mut self,
+        val: &serde_json::Value,
+        line_number: usize,
+        line_start_offset: usize,
+        session_id: &CompactString,
+        parse_failures: &mut SmallVec<[ParseFailureRecord; 2]>,
+    ) {
+        self.has_entries = true;
+
+        // CRIT-LUMEN-164: otel_conversation_id is set from the chain's first entry's requestId
+        // encountered in file order, and never overwritten thereafter.
+        if self.otel_conversation_id.is_none() {
+            if let Some(rid) = val.get("requestId").and_then(|v| v.as_str()) {
+                self.otel_conversation_id = Some(CompactString::new(rid));
+            }
+        }
+
+        // costUSD's explicit-null case was already rejected (and the line skipped) by the
+        // CRIT-LUMEN-163 null-guard; here we only need to handle a real number or an absent field.
+        if let Some(cost) = val.get("costUSD").and_then(|v| v.as_f64()) {
+            self.last_cost_usd = Some(cost);
+        }
+
+        if let Some(ts_str) = val.get("timestamp").and_then(|v| v.as_str()) {
+            if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
+                let utc_ts = ts.with_timezone(&Utc);
+                if !self.has_start {
+                    self.started_at = utc_ts;
+                    self.has_start = true;
+                }
+                self.ended_at = utc_ts;
+            }
+        }
+
+        match val.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "assistant" => self.ingest_assistant(val),
+            "user" => self.ingest_user(val),
+            "system" => self.ingest_system(val, line_number, line_start_offset, session_id, parse_failures),
+            "result" => {
+                if let Some(cost) = val.get("total_cost_usd").and_then(|v| v.as_f64()) {
+                    self.last_cost_usd = Some(cost);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ingest_assistant(&mut self, val: &serde_json::Value) {
+        let Some(message) = val.get("message").and_then(|m| m.as_object()) else {
+            return;
+        };
+        if let Some(m) = message.get("model").and_then(|v| v.as_str()) {
+            if !m.starts_with("<synthetic>") {
+                self.model_family = CompactString::new(m);
+            }
+        }
+
+        let message_id = message.get("id").and_then(|v| v.as_str()).map(CompactString::new);
+        let mut slot = message_id.as_ref().and_then(|id| self.messages.get(id).copied()).unwrap_or_default();
+
+        if let Some(usage) = message.get("usage").and_then(|u| u.as_object()).map(parse_usage) {
+            match slot.pricing_index {
+                // A later block of the same message: its usage is a snapshot of the same request,
+                // so merge with component-wise max (output_tokens grows as blocks stream), never sum.
+                Some(i) => self.pricing_inputs[i].usage = self.pricing_inputs[i].usage.component_max(&usage),
+                None => {
+                    slot.pricing_index = Some(self.pricing_inputs.len());
+                    self.pricing_inputs.push(TurnPricingInput { usage, timestamp: self.ended_at, tier: None });
+                }
+            }
+        }
+        let turn_usage = slot.pricing_index.map(|i| self.pricing_inputs[i].usage);
+
+        let (tool_calls, turn_text) = parse_assistant_content(message);
+
+        // A fresh Skill invocation takes over the carried context; otherwise this turn inherits
+        // whatever skill (if any) is currently active from an earlier turn.
+        if let Some(skill) = attribution_from_tool_calls(&tool_calls) {
+            self.current_attribution = Some(skill);
+        }
+
+        match slot.turn_index {
+            Some(i) => {
+                let turn = &mut self.turns[i];
+                turn.tool_calls.extend(tool_calls);
+                if turn_text.is_some() {
+                    turn.text = turn_text;
+                }
+                turn.usage = turn_usage;
+                turn.attribution = self.current_attribution.clone();
+            }
+            None => {
+                if turn_usage.is_some() || !tool_calls.is_empty() || turn_text.is_some() {
+                    slot.turn_index = Some(self.turns.len());
+                    self.turns.push(CanonicalTurn {
+                        attribution: self.current_attribution.clone(),
+                        turn_index: self.turns.len(),
+                        role: TurnRole::Assistant,
+                        timestamp: self.ended_at,
+                        latency_ms: 0,
+                        text: turn_text,
+                        tool_calls,
+                        tool_results: SmallVec::new(),
+                        usage: turn_usage,
+                    });
+                }
+            }
+        }
+
+        if let Some(id) = message_id {
+            self.messages.insert(id, slot);
+        }
+    }
+
+    fn ingest_user(&mut self, val: &serde_json::Value) {
+        let mut tool_results = SmallVec::new();
+        let mut user_text = None;
+
+        if let Some(msg) = val.get("message") {
+            if let Some(txt) = msg.get("content").and_then(|c| c.as_str()) {
+                user_text = Some(txt.to_string());
+            } else if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+                for b in arr {
+                    let block_type = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if block_type == "tool_result" {
+                        let tool_use_id = b.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let is_error = b.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let content_str = b.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                        tool_results.push(CanonicalToolResult {
+                            call_id: CompactString::new(tool_use_id),
+                            output_bytes: content_str.len(),
+                            line_count: content_str.lines().count(),
+                            is_error,
+                            error_class: if is_error { Some(CompactString::new("ToolError")) } else { None },
+                            truncated_output: None,
+                            otel_span_id: None,
+                        });
+                    } else if block_type == "text" {
+                        if let Some(txt) = b.get("text").and_then(|t| t.as_str()) {
+                            user_text = Some(txt.to_string());
+                        }
+                    }
+                }
+            }
+        } else if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
+            user_text = Some(txt.to_string());
+        }
+
+        if !tool_results.is_empty() {
+            self.turns.push(CanonicalTurn {
+                attribution: None,
+                turn_index: self.turns.len(),
+                role: TurnRole::ToolResult,
+                timestamp: self.ended_at,
+                latency_ms: 0,
+                text: None,
+                tool_calls: SmallVec::new(),
+                tool_results,
+                usage: None,
+            });
+        } else if let Some(text) = user_text {
+            // A new real user turn is the one real signal Claude Code gives that context has
+            // shifted -- ends any carried skill attribution from before it.
+            self.current_attribution = None;
+            self.turns.push(CanonicalTurn {
+                attribution: None,
+                turn_index: self.turns.len(),
+                role: TurnRole::User,
+                timestamp: self.ended_at,
+                latency_ms: 0,
+                text: Some(text),
+                tool_calls: SmallVec::new(),
+                tool_results: SmallVec::new(),
+                usage: None,
+            });
+        }
+    }
+
+    fn ingest_system(
+        &mut self,
+        val: &serde_json::Value,
+        line_number: usize,
+        line_start_offset: usize,
+        session_id: &CompactString,
+        parse_failures: &mut SmallVec<[ParseFailureRecord; 2]>,
+    ) {
+        let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
+        if subtype != "compact_boundary" {
+            return;
+        }
+        let seq = self.compaction_sequence;
+        self.compaction_sequence += 1;
+        let Some(meta) = val.get("compactMetadata").and_then(|m| m.as_object()) else {
+            parse_failures.push(ParseFailureRecord {
+                session_id: session_id.clone(),
+                line_number,
+                byte_offset: line_start_offset,
+                error: CompactString::new(format!("compact_boundary event (sequence {seq}): missing compactMetadata")),
+            });
+            return;
+        };
+        let trigger_str = meta.get("trigger").and_then(|v| v.as_str());
+        let pre = meta.get("preTokens").and_then(|v| v.as_u64());
+        let post = meta.get("postTokens").and_then(|v| v.as_u64());
+        let dropped = meta.get("cumulativeDroppedTokens").and_then(|v| v.as_u64());
+        let dur = meta.get("durationMs").and_then(|v| v.as_u64());
+        let trigger = match trigger_str {
+            Some("auto") => Some(CompactionTrigger::Auto),
+            Some("manual") => Some(CompactionTrigger::Manual),
+            _ => None,
+        };
+        let missing: Vec<&str> = [
+            ("trigger", trigger.is_some()),
+            ("preTokens", pre.is_some()),
+            ("postTokens", post.is_some()),
+            ("cumulativeDroppedTokens", dropped.is_some()),
+            ("durationMs", dur.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| name)
+        .collect();
+
+        if let (Some(trigger), Some(pre), Some(post), Some(dropped), Some(dur)) = (trigger, pre, post, dropped, dur) {
+            self.compaction_events.push(CompactionEvent {
+                sequence: seq,
+                trigger,
+                pre_tokens: pre,
+                post_tokens: post,
+                cumulative_dropped_tokens: dropped,
+                duration_ms: dur,
+            });
+        } else {
+            parse_failures.push(ParseFailureRecord {
+                session_id: session_id.clone(),
+                line_number,
+                byte_offset: line_start_offset,
+                error: CompactString::new(format!(
+                    "compact_boundary event (sequence {seq}): invalid or missing field(s): {}",
+                    missing.join(", ")
+                )),
+            });
+        }
+    }
+
+    fn finish(self, session_id: CompactString) -> CanonicalTranscript {
+        let wall_duration_ms = (self.ended_at - self.started_at).num_milliseconds().max(0) as u64;
+        let economics =
+            TokenEconomics::calculate(&self.pricing_inputs, &self.model_family, &pricing::SEEDED, self.last_cost_usd);
+
+        CanonicalTranscript {
+            session_id,
+            parent_session_id: None,
+            subagent_role: None,
+            orchestrator: OrchestratorKind::ClaudeCode,
+            model_family: self.model_family,
+            timing: ExecutionTiming {
+                started_at: self.started_at,
+                ended_at: self.ended_at,
+                wall_duration_ms,
+                active_duration_ms: wall_duration_ms,
+                idle_duration_ms: 0,
+                idle_gap_count: 0,
+            },
+            economics,
+            turns: self.turns,
+            subagents: Vec::new(),
+            extracted_schemas: SmallVec::new(),
+            detected_anomalies: SmallVec::new(),
+            compaction_events: self.compaction_events,
+            otel_conversation_id: self.otel_conversation_id,
+            service_tier: None,
+            parse_failures: SmallVec::new(),
+        }
+    }
+}
+
+/// The subagent branch an entry belongs to, as the role its child transcript is reported
+/// under, or `None` for the main chain. Session files mark branch entries `isSidechain: true`
+/// with an `agentId` (named `agent-<agentId>`, the same stem Claude Code gives the branch's own
+/// `subagents/agent-<agentId>.jsonl` file); stream-json output marks them with the
+/// `parent_tool_use_id` of the Agent tool call that started the branch.
+fn branch_role(val: &serde_json::Value) -> Option<CompactString> {
+    if val.get("isSidechain").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Some(match val.get("agentId").and_then(|v| v.as_str()) {
+            Some(agent) => CompactString::new(format!("agent-{agent}")),
+            None => CompactString::new("sidechain"),
+        });
+    }
+    val.get("parent_tool_use_id").and_then(|v| v.as_str()).map(CompactString::new)
+}
+
+fn parse_usage(u: &serde_json::Map<String, serde_json::Value>) -> TurnTokenUsage {
+    let field = |name: &str| u.get(name).and_then(|v| v.as_u64()).unwrap_or(0);
+
+    // usage.cache_creation carries the 5m/1h split as a nested object whose two fields sum to
+    // the flat cache_creation_input_tokens; when absent (older turns), the whole write is 5m.
+    let cache_write_1h = u
+        .get("cache_creation")
+        .and_then(|c| c.as_object())
+        .and_then(|c| c.get("ephemeral_1h_input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    // usage.output_tokens_details.thinking_tokens carries extended thinking's reasoning count.
+    let reasoning = u
+        .get("output_tokens_details")
+        .and_then(|d| d.as_object())
+        .and_then(|d| d.get("thinking_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    TurnTokenUsage {
+        input_tokens: field("input_tokens"),
+        output_tokens: field("output_tokens"),
+        cache_creation_tokens: field("cache_creation_input_tokens"),
+        cache_creation_1h_tokens: cache_write_1h,
+        cache_read_tokens: field("cache_read_input_tokens"),
+        reasoning_tokens: reasoning,
+    }
+}
+
+fn parse_assistant_content(
+    message: &serde_json::Map<String, serde_json::Value>,
+) -> (SmallVec<[CanonicalToolCall; 2]>, Option<String>) {
+    let mut tool_calls = SmallVec::new();
+    let mut turn_text = None;
+
+    if let Some(contents) = message.get("content").and_then(|c| c.as_array()) {
+        for block_obj in contents.iter().filter_map(|b| b.as_object()) {
+            match block_obj.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                "tool_use" => {
+                    let id = block_obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = block_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if !id.is_empty() || !name.is_empty() {
+                        let input = block_obj.get("input").cloned().unwrap_or(serde_json::Value::Null);
+                        let intent = parse_tool_intent(name, &input);
+                        tool_calls.push(CanonicalToolCall {
+                            call_id: CompactString::new(id),
+                            tool_name: CompactString::new(name),
+                            intent,
+                            raw_arguments: input,
+                        });
+                    }
+                }
+                "text" => {
+                    if let Some(txt) = block_obj.get("text").and_then(|v| v.as_str()) {
+                        turn_text = Some(txt.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if let Some(txt) = message.get("content").and_then(|c| c.as_str()) {
+        turn_text = Some(txt.to_string());
+    }
+
+    (tool_calls, turn_text)
+}
+
 impl ClaudeCodeAdapter {
+    /// Parses one Claude Code JSONL stream: a session file or `claude -p --output-format
+    /// stream-json` output. Subagent branch entries are parsed into child transcripts under
+    /// `subagents`, so their spend is counted and attributed to the branch. A stream holding only
+    /// one branch's entries (a subagent's own `subagents/agent-<id>.jsonl` file) parses to that
+    /// branch itself.
     pub fn parse_stream<'a>(&self, reader: Box<dyn BufRead + 'a>) -> Result<CanonicalTranscript, IngestionError> {
         let mut session_id = CompactString::new("unknown");
-        let mut model_family = CompactString::new("claude-code-unknown-model");
-        let mut turns = Vec::new();
-        let mut started_at = Utc::now();
-        let mut ended_at = Utc::now();
-        let mut has_start = false;
-
-        // One TurnPricingInput per real assistant turn with usage, priced independently at its
-        // own timestamp -- CRIT finding: this previously accumulated into scalar totals and
-        // priced the whole session as a single synthetic turn at the final timestamp, which both
-        // reported `turns: 1` regardless of the real turn count and priced any session spanning
-        // a rate-table change entirely at the last turn's rate.
-        let mut pricing_inputs: Vec<TurnPricingInput> = Vec::new();
         let mut parse_failures: SmallVec<[ParseFailureRecord; 2]> = SmallVec::new();
-        let mut otel_conversation_id: Option<CompactString> = None;
-        let mut compaction_events: SmallVec<[CompactionEvent; 4]> = SmallVec::new();
-        let mut compaction_sequence: u32 = 0;
-
-        // CRIT-LUMEN-182: carries a Skill invocation's attribution forward across subsequent
-        // assistant turns, since Claude Code gives no structural signal for "this turn happened
-        // because of that earlier skill" -- see attribution_from_tool_calls's own doc comment.
-        // Reset on the next real user turn (a new top-level request), which is the one point
-        // where Claude Code does give a real signal that context has shifted; carried through
-        // ToolResult turns unchanged, since those are tool output being returned, not a new
-        // request. Overwritten (not reset) by a newer Skill invocation.
-        let mut current_attribution: Option<AttributionSource> = None;
-
-        // costUSD is Claude Code's own reported cost, wired through TokenEconomics::calculate's
-        // provided_cost_usd twin-field (CRIT-LUMEN-160) for drift detection against the
-        // independently-computed total_cost_usd. It's unclear whether costUSD is a per-message
-        // delta or a cumulative running total, so treated last-write-wins, same as OpenCode's
-        // accumulated_cost (commit c87e801) and Codex's token_count.
-        let mut last_cost_usd: Option<f64> = None;
+        let mut main = ChainState::new();
+        // In first-seen order, so child transcripts are reported in file order.
+        let mut branches: Vec<(CompactString, ChainState)> = Vec::new();
 
         'lines: for jsonl_line in jsonl_lines(reader) {
             let (line_number, line_start_offset, raw_text) = match jsonl_line {
@@ -167,322 +568,50 @@ impl ClaudeCodeAdapter {
                 }
             }
 
-            // CRIT-LUMEN-026: entries with isSidechain=true belong to a subagent/parallel
-            // branch, distinct from the main chain -- exclude them from the main transcript's
-            // turns entirely. Real Claude Code session field is camelCase "isSidechain"
-            // (verified against 31 real local ~/.claude/projects/*/*.jsonl transcripts;
-            // snake_case "is_sidechain" never occurs in any real file).
-            let is_sidechain = val.get("isSidechain").and_then(|v| v.as_bool()).unwrap_or(false);
-            if is_sidechain {
-                continue;
-            }
-
-            // CRIT-LUMEN-164: otel_conversation_id is set from the first non-sidechain entry's
-            // requestId encountered in file order, and never overwritten thereafter.
-            if otel_conversation_id.is_none() {
-                if let Some(rid) = val.get("requestId").and_then(|v| v.as_str()) {
-                    otel_conversation_id = Some(CompactString::new(rid));
-                }
-            }
-
-            // costUSD's explicit-null case was already rejected (and the line skipped) by the
-            // CRIT-LUMEN-163 null-guard above; here we only need to handle a real number or an
-            // absent field.
-            if let Some(cost) = val.get("costUSD").and_then(|v| v.as_f64()) {
-                last_cost_usd = Some(cost);
-            }
-
-            // Extract session ID
-            if let Some(s) = val.get("sessionId").and_then(|v| v.as_str()) {
-                if session_id == "unknown" {
+            // Session files spell it `sessionId`; stream-json output spells it `session_id`.
+            if session_id == "unknown" {
+                if let Some(s) = val.get("sessionId").or_else(|| val.get("session_id")).and_then(|v| v.as_str()) {
                     session_id = CompactString::new(s);
                 }
             }
 
-            // Extract timestamp from message or attachment
-            if let Some(ts_str) = val.get("timestamp").and_then(|v| v.as_str()) {
-                if let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) {
-                    let utc_ts = ts.with_timezone(&Utc);
-                    if !has_start {
-                        started_at = utc_ts;
-                        has_start = true;
+            let chain = match branch_role(&val) {
+                None => &mut main,
+                Some(role) => match branches.iter().position(|(r, _)| *r == role) {
+                    Some(i) => &mut branches[i].1,
+                    None => {
+                        branches.push((role, ChainState::new()));
+                        let last = branches.len() - 1;
+                        &mut branches[last].1
                     }
-                    ended_at = utc_ts;
-                }
-            }
-
-            let line_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-
-            if line_type == "assistant" {
-                if let Some(message) = val.get("message").and_then(|m| m.as_object()) {
-                    if let Some(m) = message.get("model").and_then(|v| v.as_str()) {
-                        if !m.starts_with("<synthetic>") {
-                            model_family = CompactString::new(m);
-                        }
-                    }
-
-                    // Extract token usage
-                    let mut turn_usage = None;
-                    if let Some(u) = message.get("usage").and_then(|u| u.as_object()) {
-                        let in_tok = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let out_tok = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let cache_write = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let cache_read = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-
-                        // Real usage.cache_creation carries the 5m/1h split as a nested object
-                        // whose two fields sum to the flat cache_creation_input_tokens read
-                        // above; when absent (older cache-less turns), the whole write is 5m.
-                        let cache_write_1h = u
-                            .get("cache_creation")
-                            .and_then(|c| c.as_object())
-                            .and_then(|c| c.get("ephemeral_1h_input_tokens"))
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-
-                        // Real usage.output_tokens_details.thinking_tokens carries extended
-                        // thinking's reasoning token count for this turn.
-                        let reasoning = u
-                            .get("output_tokens_details")
-                            .and_then(|d| d.as_object())
-                            .and_then(|d| d.get("thinking_tokens"))
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-
-                        let usage = TurnTokenUsage {
-                            input_tokens: in_tok,
-                            output_tokens: out_tok,
-                            cache_creation_tokens: cache_write,
-                            cache_creation_1h_tokens: cache_write_1h,
-                            cache_read_tokens: cache_read,
-                            reasoning_tokens: reasoning,
-                        };
-
-                        pricing_inputs.push(TurnPricingInput { usage, timestamp: ended_at, tier: None });
-                        turn_usage = Some(usage);
-                    }
-
-                    // Extract tool calls and text
-                    let mut tool_calls = SmallVec::new();
-                    let mut turn_text = None;
-
-                    if let Some(contents) = message.get("content").and_then(|c| c.as_array()) {
-                        for block in contents {
-                            if let Some(block_obj) = block.as_object() {
-                                let block_type = block_obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                                if block_type == "tool_use" {
-                                    let id = block_obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                    let name = block_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                    if !id.is_empty() || !name.is_empty() {
-                                        let input = block_obj.get("input").cloned().unwrap_or(serde_json::Value::Null);
-                                        let intent = parse_tool_intent(name, &input);
-
-                                        tool_calls.push(CanonicalToolCall {
-                                            call_id: CompactString::new(id),
-                                            tool_name: CompactString::new(name),
-                                            intent,
-                                            raw_arguments: input,
-                                        });
-                                    }
-                                } else if block_type == "text" {
-                                    if let Some(txt) = block_obj.get("text").and_then(|v| v.as_str()) {
-                                        turn_text = Some(txt.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    } else if let Some(txt) = message.get("content").and_then(|c| c.as_str()) {
-                        turn_text = Some(txt.to_string());
-                    }
-
-                    // Only push if turn has substantive content, tools, or usage
-                    if turn_usage.is_some() || !tool_calls.is_empty() || turn_text.is_some() {
-                        // A fresh Skill invocation in this turn takes over the carried context;
-                        // otherwise this turn inherits whatever skill (if any) is currently
-                        // active from an earlier turn.
-                        if let Some(skill) = attribution_from_tool_calls(&tool_calls) {
-                            current_attribution = Some(skill);
-                        }
-                        let attribution = current_attribution.clone();
-                        turns.push(CanonicalTurn {
-                            attribution,
-                            turn_index: turns.len(),
-                            role: TurnRole::Assistant,
-                            timestamp: ended_at,
-                            latency_ms: 0,
-                            text: turn_text,
-                            tool_calls,
-                            tool_results: SmallVec::new(),
-                            usage: turn_usage,
-                        });
-                    }
-                }
-            } else if line_type == "user" {
-                let mut tool_results = SmallVec::new();
-                let mut user_text = None;
-
-                if let Some(msg) = val.get("message") {
-                    if let Some(txt) = msg.get("content").and_then(|c| c.as_str()) {
-                        user_text = Some(txt.to_string());
-                    } else if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
-                        for b in arr {
-                            let block_type = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                            if block_type == "tool_result" {
-                                let tool_use_id = b.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
-                                let is_error = b.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
-                                let content_str = b.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                                tool_results.push(CanonicalToolResult {
-                                    call_id: CompactString::new(tool_use_id),
-                                    output_bytes: content_str.len(),
-                                    line_count: content_str.lines().count(),
-                                    is_error,
-                                    error_class: if is_error { Some(CompactString::new("ToolError")) } else { None },
-                                    truncated_output: None,
-                                    otel_span_id: None,
-                                });
-                            } else if block_type == "text" {
-                                if let Some(txt) = b.get("text").and_then(|t| t.as_str()) {
-                                    user_text = Some(txt.to_string());
-                                }
-                            }
-                        }
-                    }
-                } else if let Some(txt) = val.get("text").and_then(|v| v.as_str()) {
-                    user_text = Some(txt.to_string());
-                }
-
-                if !tool_results.is_empty() {
-                    turns.push(CanonicalTurn {
-                        attribution: None,
-                        turn_index: turns.len(),
-                        role: TurnRole::ToolResult,
-                        timestamp: ended_at,
-                        latency_ms: 0,
-                        text: None,
-                        tool_calls: SmallVec::new(),
-                        tool_results,
-                        usage: None,
-                    });
-                } else if let Some(text) = user_text {
-                    // A new real user turn is the one real signal Claude Code gives that
-                    // context has shifted -- ends any carried skill attribution from before it.
-                    current_attribution = None;
-                    turns.push(CanonicalTurn {
-                        attribution: None,
-                        turn_index: turns.len(),
-                        role: TurnRole::User,
-                        timestamp: ended_at,
-                        latency_ms: 0,
-                        text: Some(text),
-                        tool_calls: SmallVec::new(),
-                        tool_results: SmallVec::new(),
-                        usage: None,
-                    });
-                }
-            } else if line_type == "system" {
-                let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
-                if subtype == "compact_boundary" {
-                    let seq = compaction_sequence;
-                    compaction_sequence += 1;
-                    match val.get("compactMetadata").and_then(|m| m.as_object()) {
-                        None => {
-                            parse_failures.push(ParseFailureRecord {
-                                session_id: session_id.clone(),
-                                line_number,
-                                byte_offset: line_start_offset,
-                                error: CompactString::new(format!(
-                                    "compact_boundary event (sequence {seq}): missing compactMetadata"
-                                )),
-                            });
-                        }
-                        Some(meta) => {
-                            let trigger_str = meta.get("trigger").and_then(|v| v.as_str());
-                            let pre = meta.get("preTokens").and_then(|v| v.as_u64());
-                            let post = meta.get("postTokens").and_then(|v| v.as_u64());
-                            let dropped = meta.get("cumulativeDroppedTokens").and_then(|v| v.as_u64());
-                            let dur = meta.get("durationMs").and_then(|v| v.as_u64());
-                            let trigger = match trigger_str {
-                                Some("auto") => Some(CompactionTrigger::Auto),
-                                Some("manual") => Some(CompactionTrigger::Manual),
-                                _ => None,
-                            };
-                            let missing: Vec<&str> = [
-                                ("trigger", trigger.is_some()),
-                                ("preTokens", pre.is_some()),
-                                ("postTokens", post.is_some()),
-                                ("cumulativeDroppedTokens", dropped.is_some()),
-                                ("durationMs", dur.is_some()),
-                            ]
-                            .into_iter()
-                            .filter(|(_, ok)| !ok)
-                            .map(|(name, _)| name)
-                            .collect();
-
-                            if let (Some(trigger), Some(pre), Some(post), Some(dropped), Some(dur)) =
-                                (trigger, pre, post, dropped, dur)
-                            {
-                                compaction_events.push(CompactionEvent {
-                                    sequence: seq,
-                                    trigger,
-                                    pre_tokens: pre,
-                                    post_tokens: post,
-                                    cumulative_dropped_tokens: dropped,
-                                    duration_ms: dur,
-                                });
-                            } else {
-                                parse_failures.push(ParseFailureRecord {
-                                    session_id: session_id.clone(),
-                                    line_number,
-                                    byte_offset: line_start_offset,
-                                    error: CompactString::new(format!(
-                                        "compact_boundary event (sequence {seq}): invalid or missing field(s): {}",
-                                        missing.join(", ")
-                                    )),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+                },
+            };
+            chain.ingest(&val, line_number, line_start_offset, &session_id, &mut parse_failures);
         }
 
-        let wall_duration_ms = (ended_at - started_at).num_milliseconds().max(0) as u64;
-
-        let economics = TokenEconomics::calculate(&pricing_inputs, &model_family, &pricing::SEEDED, last_cost_usd);
-
-        Ok(CanonicalTranscript {
-            session_id,
-            parent_session_id: None,
-            subagent_role: None,
-            orchestrator: OrchestratorKind::ClaudeCode,
-            model_family,
-            timing: ExecutionTiming {
-                started_at,
-                ended_at,
-                wall_duration_ms,
-                active_duration_ms: wall_duration_ms,
-                idle_duration_ms: 0,
-                idle_gap_count: 0,
-            },
-            economics,
-            turns,
-            subagents: Vec::new(),
-            extracted_schemas: SmallVec::new(),
-            detected_anomalies: SmallVec::new(),
-            compaction_events,
-            otel_conversation_id,
-            service_tier: None,
-            parse_failures,
-        })
+        let mut transcript = if !main.has_entries && branches.len() == 1 {
+            let (_, only_branch) = branches.remove(0);
+            only_branch.finish(session_id.clone())
+        } else {
+            main.finish(session_id.clone())
+        };
+        for (role, branch) in branches {
+            let mut child = branch.finish(session_id.clone());
+            child.parent_session_id = Some(session_id.clone());
+            child.subagent_role = Some(role);
+            transcript.subagents.push(child);
+        }
+        transcript.parse_failures = parse_failures;
+        Ok(transcript)
     }
-}
 
-impl ClaudeCodeAdapter {
-    /// Parses a session's main transcript file plus any sibling `subagents/<worker>.jsonl`
-    /// files found alongside it, linking each as a child transcript via `parent_session_id`
-    /// and `subagent_role` (CRIT-LUMEN-026). A missing `subagents/` directory, or a
-    /// `subagents/<worker>.jsonl` file with no corresponding `isSidechain` entries in the
-    /// main file, is not an error -- it is simply linked (or, for a missing directory, simply
-    /// absent) without failing the parse.
+    /// Parses a session's main transcript file plus its subagent transcript files, linking each
+    /// as a child transcript via `parent_session_id` and `subagent_role` (CRIT-LUMEN-026).
+    /// Claude Code writes a session's subagents to `<session-id>/subagents/agent-<id>.jsonl`
+    /// beside `<session-id>.jsonl`; a `subagents/` directory directly beside the main file is
+    /// read too. A subagent file replaces any branch of the same role parsed inline from the
+    /// main file, so a branch present in both is counted once. Missing directories are not an
+    /// error.
     pub fn parse_session_with_subagents(
         &self,
         session_dir: &std::path::Path,
@@ -492,20 +621,29 @@ impl ClaudeCodeAdapter {
         let main_file = std::fs::File::open(&main_path).map_err(IngestionError::Io)?;
         let mut transcript = self.parse_stream(Box::new(std::io::BufReader::new(main_file)))?;
 
-        let subagents_dir = session_dir.join("subagents");
-        if let Ok(entries) = std::fs::read_dir(&subagents_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                    continue;
-                }
-                let worker = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown").to_string();
-                let file = std::fs::File::open(&path).map_err(IngestionError::Io)?;
-                let mut child = self.parse_stream(Box::new(std::io::BufReader::new(file)))?;
-                child.parent_session_id = Some(transcript.session_id.clone());
-                child.subagent_role = Some(CompactString::new(worker));
-                transcript.subagents.push(child);
+        let session_stem = std::path::Path::new(main_file_name).file_stem().unwrap_or_default();
+        let mut subagent_paths = Vec::new();
+        for dir in [session_dir.join(session_stem).join("subagents"), session_dir.join("subagents")] {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                subagent_paths.extend(
+                    entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl")),
+                );
             }
+        }
+        // read_dir order is platform-dependent; sort so child order is deterministic.
+        subagent_paths.sort();
+
+        for path in subagent_paths {
+            let worker = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown").to_string();
+            let file = std::fs::File::open(&path).map_err(IngestionError::Io)?;
+            let mut child = self.parse_stream(Box::new(std::io::BufReader::new(file)))?;
+            child.parent_session_id = Some(transcript.session_id.clone());
+            child.subagent_role = Some(CompactString::new(&worker));
+            transcript.subagents.retain(|inline| inline.subagent_role.as_deref() != Some(worker.as_str()));
+            transcript.subagents.push(child);
         }
 
         Ok(transcript)

@@ -140,7 +140,7 @@ fn test_claude_code_adapter_missing_model_field_does_not_default_to_real_sonnet_
 }
 
 #[test]
-fn test_claude_code_adapter_excludes_sidechain_entries_from_main_turns() {
+fn test_claude_code_adapter_moves_sidechain_entries_out_of_main_turns() {
     // CRIT-LUMEN-026: isSidechain:true entries belong to a subagent branch, not the main chain.
     // Real Claude Code session field is camelCase "isSidechain" (verified against 31 real local
     // ~/.claude/projects/*/*.jsonl transcripts; snake_case "is_sidechain" never occurs).
@@ -154,6 +154,11 @@ fn test_claude_code_adapter_excludes_sidechain_entries_from_main_turns() {
     assert_eq!(transcript.turns.len(), 1);
     assert_eq!(transcript.turns[0].role, TurnRole::User);
     assert_eq!(transcript.turns[0].text.as_deref(), Some("main message"));
+
+    // The branch is kept as its own child transcript, not dropped.
+    assert_eq!(transcript.subagents.len(), 1);
+    assert_eq!(transcript.subagents[0].subagent_role.as_deref(), Some("sidechain"));
+    assert_eq!(transcript.subagents[0].turns[0].text.as_deref(), Some("sidechain message"));
 }
 
 #[test]
@@ -290,7 +295,7 @@ fn test_claude_code_adapter_non_utf8_line_is_skipped_not_fatal() {
 #[test]
 fn test_claude_code_adapter_otel_conversation_id_first_non_sidechain_wins() {
     // CRIT-LUMEN-164: otel_conversation_id is set from the first non-sidechain entry's requestId,
-    // never overwritten thereafter; sidechain entries are skipped entirely.
+    // never overwritten thereafter; sidechain entries belong to their branch's child transcript.
     // Real Claude Code session field is camelCase "isSidechain" (verified against real local
     // transcripts).
     let sample = r#"{"type":"user","isSidechain":true,"requestId":"req-side","message":{"role":"user","content":"side"}}

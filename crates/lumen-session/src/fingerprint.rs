@@ -25,6 +25,15 @@ pub fn detect_orchestrator(sample_bytes: &[u8]) -> Option<OrchestratorKind> {
         return Some(OrchestratorKind::ClaudeCode);
     }
 
+    // `claude -p --output-format stream-json` output: snake_case `session_id`, no `parentUuid`,
+    // opening with a `system`/`init` line whose tool and server lists can push later lines past
+    // the sample. Its message lines carry `parent_tool_use_id`, which no other format writes.
+    if sample_str.contains("\"session_id\"")
+        && (sample_str.contains("\"subtype\":\"init\"") || sample_str.contains("\"parent_tool_use_id\""))
+    {
+        return Some(OrchestratorKind::ClaudeCode);
+    }
+
     if sample_str.contains("\"step_index\"")
         && (sample_str.contains("\"source\":\"USER_EXPLICIT\"")
             || sample_str.contains("\"source\":\"MODEL\"")

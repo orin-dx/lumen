@@ -92,4 +92,18 @@ impl TurnTokenUsage {
     pub fn total_tokens(&self) -> u64 {
         self.prompt_tokens() + self.output_tokens
     }
+
+    /// Component-wise max of two usage snapshots of the same API request. Claude Code repeats a
+    /// message's usage on every content-block line, with `output_tokens` growing as the blocks
+    /// stream; the max is that request's final usage, where a sum would count it once per block.
+    pub fn component_max(&self, other: &Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.max(other.input_tokens),
+            output_tokens: self.output_tokens.max(other.output_tokens),
+            cache_creation_tokens: self.cache_creation_tokens.max(other.cache_creation_tokens),
+            cache_creation_1h_tokens: self.cache_creation_1h_tokens.max(other.cache_creation_1h_tokens),
+            cache_read_tokens: self.cache_read_tokens.max(other.cache_read_tokens),
+            reasoning_tokens: self.reasoning_tokens.max(other.reasoning_tokens),
+        }
+    }
 }
